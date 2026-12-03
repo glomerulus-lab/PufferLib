@@ -309,10 +309,10 @@ static int g_mpn_bwd_rows = 0;
 
 // Default rows per warp. Measured (bench_mpn, bf16, RTX 3060, train bwd per
 // minibatch, R = 1 / 2 / 4): H=64 2.32 / 2.28 / 2.54 ms, H=128 6.73 / 5.09 /
-// 6.17 ms. H=256 only has R=1 measured, so it stays at 1.
+// 6.17 ms, H=256 22.96 / 19.73 / - ms. R=2 wherever it is compiled (H <= 256).
 static int mpn_bwd_rows(int H) {
     int K = H / 32;
-    int r = g_mpn_bwd_rows > 0 ? g_mpn_bwd_rows : (K <= 4 ? 2 : 1);
+    int r = g_mpn_bwd_rows > 0 ? g_mpn_bwd_rows : (K <= 8 ? 2 : 1);
     // Compiled (K, R): R in {1, 2, 4} for K <= 8, R = 1 above.
     if (K > 8 || (r != 1 && r != 2 && r != 4)) {
         r = 1;
