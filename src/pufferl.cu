@@ -347,6 +347,9 @@ typedef struct {
     int gpu_id;
     int artifact_owner;
     ncclUniqueId* nccl_id;
+    // Set by eval_make: rollout-only trainer, skips train-only buffers
+    // (carry snapshots), which matters for network = mpn's H^2 state.
+    int eval_only;
 } TrainContext;
 
 typedef struct ObsTensor {
@@ -2007,7 +2010,8 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     register_rollout_buffers(&pufferl->rollouts,
         acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
-    if (!hypers.reset_every_horizon) {
+    // Eval never trains: rollouts() skips the snapshot when this is unallocated.
+    if (!hypers.reset_every_horizon && !ctx->eval_only) {
         pufferl->rollouts.initial_states = {
             .shape = {async_slots, num_layers, total_agents, state_size}};
         alloc_register(acts, &pufferl->rollouts.initial_states);
@@ -3005,7 +3009,9 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
     if (render) {
         puf_ini_put(ini, "train.horizon", "1");
     }
-    PuffeRL* p = create_pufferl(ini, ctx);
+    TrainContext eval_ctx = *ctx;
+    eval_ctx.eval_only = 1;
+    PuffeRL* p = create_pufferl(ini, &eval_ctx);
     if (match) {
         char a_buf[4096], b_buf[4096];
         const char* a = puf_checkpoint_path_key(ini, "load_model_path", a_buf, sizeof(a_buf));
