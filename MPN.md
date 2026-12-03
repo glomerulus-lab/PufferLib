@@ -1,8 +1,14 @@
 # MPN: Multi-Plasticity Network layer
 
-This document describes the **MPNpre** recurrent layer: the presynaptic variant
-of the multi-plasticity network from Aitken & Mihalas (2023), *eLife* 12:e83035
-(Eq. 1 and Eq. 13), with PufferLib's gated highway connection added on top.
+This document describes two recurrent layers based on the multi-plasticity
+network (MPN) of Aitken & Mihalas (2023), *eLife* 12:e83035, each with
+PufferLib's gated highway connection added on top:
+
+- **MPNpre** (`network = mpn_pre`, Eq. 1 and Eq. 13): presynaptic-only
+  plasticity, so the plastic state reduces to an $H$-vector. Most of this
+  document.
+- **Full MPN** (`network = mpn`, Eq. 1): a plastic $H \times H$ matrix per
+  layer per agent. See [Full MPN](#full-mpn).
 
 ## Selecting the recurrent network
 
@@ -27,6 +33,24 @@ Implementation of MPNpre: `src/networks/mpn_pre.cu` (`mpnpre_*` kernels and
 `mpnpre_forward`, `mpnpre_forward_train`, `mpnpre_backward`; shared constants in
 `src/networks/mpn_common.cu`), CPU inference mirror in `src/puffercpu.c`
 (`mpnpre_layer`), float64 reference in `tests/test_mpn.py`.
+
+## Tests and benchmarks
+
+All need a CUDA machine except `cpu`; run from the repo root.
+
+```bash
+uv run python tests/test_mpn.py            # all modes, mpn_pre and mpn
+uv run python tests/test_mpn.py wide full  # one mode / network
+uv run python tests/bench_mpn.py           # network op timings, minimal's sizes
+uv run python tests/bench_mpn.py mpn --hidden 256 --fwd-rows 1,2,4 --bwd-rows 1,2
+```
+
+`test_mpn.py` checks both MPN variants against float64 PyTorch references:
+`cuda` (fp32 build: layout, init, forward, rollout vs train, every gradient,
+at $H = 64$), `bf16` (rollout vs train parity), `cpu` (`src/puffercpu.c`) and
+`wide` (the `cuda` checks at $H = 128 \dots 1024$). Full MPN is checked at
+every compiled rows-per-warp. `bench_mpn.py` times the network ops alone with
+CUDA events (`--help` for sizes); it covers `mingru` too.
 
 ## Notation
 
@@ -236,28 +260,73 @@ G_{t-1} &= (1 - d_t) \big(\lambda G_t + W_a \odot (\tfrac{\partial \mathcal L}{\
 \end{aligned}
 $$
 
-**Kernels.** Row $i$ of $M$ only needs $x_t$ and $h_{t,i}$, so one warp owns one
-(agent, row), keeps that row of $M$ (forward) or $G$ (backward) in registers
-for the whole horizon, and needs no cross-warp sync. Both scans give each
-warp $R$ rows of one agent (forward: 4 up to $H = 128$, 2 at 256; backward:
-2 up to $H = 256$; 1 above; chosen with `tests/bench_mpn.py`), so the rows share the loads of $x_t$ and their
-reductions interleave; the backward also sums the rows' $\partial x$
-contributions in registers before one atomic per column. The scans are templated on
-$K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
-unmodulated terms ($\partial a\, x^\top$ for $\partial W$, $W^\top \partial a$
-for $\partial x$) go through the usual GEMMs; the plastic terms that sum across
-rows ($\partial x$) or agents ($\partial W_a$) use f32 atomics.
+**Kernels.** Row $i$ of $M$ only needs $x_t$ and $h_{t,i}$, so rows are
+independent: each warp owns $R$ consecutive rows of one agent, keeps those
+rows of $M$ (forward) or $G$ (backward) and of $W_a$ in registers for the
+whole horizon, and needs no cross-warp sync. The $R$ rows share the loads of
+$x_t$ and their row reductions interleave; the backward also sums the rows'
+$\partial x$ contributions in registers before one f32 atomic per column, and
+adds its $\partial W_a$ term with f32 atomics once per warp. The unmodulated
+terms ($\partial a\, x^\top$ for $\partial W$, $W^\top \partial a$ for
+$\partial x$) go through the usual GEMMs. Training stores every
+$\tilde M_{t-1}$ for the backward. Rollout runs the forward scan with $T = 1$.
 
-**Memory.** Training caches every $\tilde M_{t-1}$:
-`num_layers x minibatch_size x H^2` elements (printed at startup; e.g. 1 GB in
-bf16 for 4 layers, minibatch 8192, $H = 128$). Recurrent state is
-`num_layers x total_agents x H^2` per copy, and the trainer keeps several
-copies (also printed). The trainer refuses state tensors over $2^{31}$
-elements.
+The scans are templated on $K = H/32$, so `hidden_size` must be one of 32, 64,
+128, 256, 512 or 1024. Rows per warp, chosen with `tests/bench_mpn.py`:
 
-**Not yet optimized.** The cache could be replaced by checkpointing every
-$K$ steps and recomputing, and the $\partial x$ atomics by a per-agent block
-reduction.
+| `hidden_size` | forward $R$ | backward $R$ |
+|---|---|---|
+| 32 – 128 | 4 | 2 |
+| 256 | 2 | 2 |
+| 512, 1024 | 1 | 1 |
+
+**Memory and sizing.** Full MPN memory is dominated by two terms, both
+$\propto$ `num_layers x H^2` (2 bytes per element in bf16):
+
+- recurrent state, `num_layers x total_agents x H^2` per copy. The trainer
+  keeps 2 copies with `reset_every_horizon = 1` (rollout buffers and train
+  state), 4 with the default carry and `async = 1` (plus two snapshots);
+- the training cache, `num_layers x minibatch_size x H^2`.
+
+So VRAM $\approx$ `(copies x total_agents + minibatch_size) x num_layers x H^2 x 2`
+bytes plus the rest of the trainer; both terms are printed at startup. On a
+12 GB card with 4 layers, roughly:
+
+| `hidden_size` | bytes per agent or minibatch row | fits, e.g. (2 copies) |
+|---|---|---|
+| 128 | 131 KB | `minimal` defaults: 8192 agents, minibatch 8192 (~4 GB measured) |
+| 256 | 524 KB | 4096 agents, minibatch 4096–8192 |
+| 512 | 2.1 MB | 1024 agents, minibatch 2048 |
+| 1024 | 8.4 MB | 256 agents, minibatch 512 |
+
+The state-copy kernels index with `int`, so the trainer also refuses state
+tensors over $2^{31}$ elements (`num_layers x total_agents x H^2`). An
+allocation that does not fit fails with the requested and free sizes.
+`mingru` and `mpn_pre` keep $H$ state per agent and fit at any of these widths.
+
+**Performance.** `tests/bench_mpn.py` times the network ops alone (no
+encoder, decoder, PPO or env) per epoch of `minimal` (8192 agents x 64 steps,
+minibatch 8192, 4 layers, bf16) on an RTX 3060 (12 GB, ~360 GB/s):
+
+| network | `hidden_size` | train fwd + bwd / minibatch | train / epoch | rollout / epoch |
+|---|---|---|---|---|
+| `mingru` | 128 | 0.45 + 0.67 ms | 0.07 s | 0.03 s |
+| `mpn_pre` | 128 | 0.44 + 0.63 ms | 0.07 s | 0.03 s |
+| `mpn` | 64 | 1.32 + 2.21 ms | 0.23 s | 0.12 s |
+| `mpn` | 128 | 4.14 + 5.09 ms | 0.59 s | 0.45 s |
+| `mpn` | 256 | 15.04 + 19.72 ms | 2.23 s | 1.75 s |
+
+End to end, `minimal` trains at about 300K SPS with `mpn` (H = 128) and 2.5M
+with `mpn_pre`. At $H \ge 128$ full MPN is close to this card's memory
+bandwidth: each rollout step reads and writes the whole state, and each
+minibatch writes and reads the cache. Further speedups have to move fewer
+bytes (smaller $H$, fewer plastic layers, or a smaller cache).
+
+**Tried and reverted.** Checkpointing $M$ every $1024/H$ steps and rebuilding
+each chunk in registers in the backward cut the cache 8x but made the backward
+slower (6.65 -> 10.5 ms at $H = 128$): the rebuilt chunk costs registers and
+occupancy, and cannot coexist with several rows per warp. A rebuild through
+shared memory is the remaining option if memory, not speed, becomes the limit.
 
 ## Reference
 
