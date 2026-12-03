@@ -241,19 +241,24 @@ $$
 for the whole horizon, and needs no cross-warp sync. The scans are templated on
 $K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
 unmodulated terms ($\partial a\, x^\top$ for $\partial W$, $W^\top \partial a$
-for $\partial x$) go through the usual GEMMs; the plastic terms that sum across
-rows ($\partial x$) or agents ($\partial W_a$) use f32 atomics.
+for $\partial x$) go through the usual GEMMs. In the backward, a block of 8
+warps covers 8 rows of one agent and sums its $\partial x$ contributions in
+shared memory before one f32 atomic per column; $\partial W_a$ uses f32
+atomics once per warp.
 
-**Memory.** Training caches every $\tilde M_{t-1}$:
-`num_layers x minibatch_size x H^2` elements (printed at startup; e.g. 1 GB in
-bf16 for 4 layers, minibatch 8192, $H = 128$). Recurrent state is
+**Checkpointing.** The forward saves $M$ only every $C = 1024/H$ steps
+($C = 8$ at $H = 128$). The backward walks the chunks last to first and
+rebuilds each chunk's $\tilde M_{t-1}$ in registers ($C \cdot H/32 = 32$ floats
+per lane) from the checkpoint and the stored $a_t$. The rebuild needs no
+reduction, since $h_t = \tanh(a_t)$ is stored, and `mpn_hebb` makes it
+bit-identical to the forward.
+
+**Memory.** Checkpoints are `num_layers x segments x ceil(horizon/C) x H^2`
+elements (printed at startup; e.g. 134 MB in bf16 for 4 layers, minibatch
+8192, horizon 64, $H = 128$). Recurrent state is
 `num_layers x total_agents x H^2` per copy, and the trainer keeps several
 copies (also printed). The trainer refuses state tensors over $2^{31}$
 elements.
-
-**Not yet optimized.** The cache could be replaced by checkpointing every
-$K$ steps and recomputing, and the $\partial x$ atomics by a per-agent block
-reduction.
 
 ## Reference
 

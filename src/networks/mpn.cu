@@ -15,10 +15,13 @@
 // for the whole T loop, and needs no cross-warp sync. Lane l holds columns
 // j = l + 32k for k < K = H/32.
 //
-// Training stores every post-reset M~_{t-1} (B, T, H*H) for the backward
-// scan. Cross-row sums in the backward (dx and dW of the plastic term) use
-// f32 atomics. This is the simple, exact version; see MPN.md for the plan to
-// checkpoint/recompute and to replace the atomics.
+// Training saves M only every C = 1024/H steps (checkpoints, (B, ceil(T/C),
+// H*H)). The backward scan rebuilds each chunk's C states in registers from its
+// checkpoint and the stored a_t, so it needs no per-step cache. mpn_hebb keeps
+// the rebuild bit-identical to the forward. In the backward, the 8 warps of a
+// block are 8 rows of one agent: they sum their dx contributions in shared
+// memory before one f32 atomic per column; dW_a of the plastic term uses f32
+// atomics once per warp.
 // Included from algo.cu; selected with [policy] network = mpn.
 #include "mpn_common.cu"
 
@@ -34,6 +37,17 @@ static bool mpn_hidden_supported(int H) {
     return K >= 1 && K <= 32 && (K & (K - 1)) == 0;
 }
 
+// Steps per checkpoint. The backward keeps C*K = 32 floats of rebuilt M per lane.
+static int mpn_chunk(int H) {
+    return 1024 / H;
+}
+
+// One Hebbian step of one element, rounded like the stored state. Explicit fma
+// so the forward scan and the backward rebuild produce identical bits.
+__device__ __forceinline__ float mpn_hebb(float m, float lam, float c, float h, float x) {
+    return to_float(from_float(__fmaf_rn(c * h, x, lam * m)));
+}
+
 __device__ __forceinline__ float mpn_warp_sum(float v) {
     for (int off = 16; off > 0; off >>= 1) {
         v += __shfl_xor_sync(0xffffffff, v, off);
@@ -47,15 +61,16 @@ __device__ __forceinline__ float mpn_warp_sum(float v) {
 // so the Hebbian update and the output gate (mpn_post) see the same value.
 // M is rounded to precision_t every step so training reproduces the state
 // sequence rollout stores. state_in (B, H*H) is M_0 (row-major M[i][j]).
-// m_cache (B, T, H*H) gets M~_{t-1} when non-null (training). state_out gets
-// M_T when non-null (rollout; may alias state_in since each warp reads its row
-// before writing it). terminals (B, T) may be null.
+// m_ckpt (B, ceil(T/C), H*H) gets M_{t-1} (before step t's reset) at every
+// t % C == 0 when non-null (training). state_out gets M_T when non-null
+// (rollout; may alias state_in since each warp reads its row before writing
+// it). terminals (B, T) may be null.
 template <int K>
 __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
-        precision_t* __restrict__ m_cache, const precision_t* __restrict__ x,
+        precision_t* __restrict__ m_ckpt, const precision_t* __restrict__ x,
         const precision_t* state_in, precision_t* state_out,
         const precision_t* __restrict__ terminals, const precision_t* __restrict__ W,
-        const precision_t* __restrict__ scal, int B, int T, int H) {
+        const precision_t* __restrict__ scal, int B, int T, int H, int C) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
     if (warp >= B * H) {
@@ -74,7 +89,15 @@ __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
         m[k] = to_float(state_in[srow + j]);
     }
 
+    int NC = (T + C - 1) / C;
     for (int t = 0; t < T; t++) {
+        if (m_ckpt != NULL && t % C == 0) {
+            long crow = (((long)b * NC + t / C) * H + i) * H;
+            #pragma unroll
+            for (int k = 0; k < K; k++) {
+                m_ckpt[crow + lane + 32 * k] = from_float(m[k]);
+            }
+        }
         // terminal[t] and observation[t] are emitted together after the prior step.
         if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
             #pragma unroll
@@ -93,13 +116,6 @@ __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
             xv[k] = to_float(x[xrow + j]);
             part += w[k] * m[k] * xv[k];
         }
-        if (m_cache != NULL) {
-            long crow = (bt * H + i) * H;
-            #pragma unroll
-            for (int k = 0; k < K; k++) {
-                m_cache[crow + lane + 32 * k] = from_float(m[k]);
-            }
-        }
         // The shuffle reduction syncs the warp, so every lane has read
         // combined[ai] before lane 0 overwrites it.
         float a = to_float(from_float(base + mpn_warp_sum(part)));
@@ -109,7 +125,7 @@ __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
         }
         #pragma unroll
         for (int k = 0; k < K; k++) {
-            m[k] = to_float(from_float(lam * m[k] + c * h * xv[k]));
+            m[k] = mpn_hebb(m[k], lam, c, h, xv[k]);
         }
     }
 
@@ -142,33 +158,40 @@ __global__ void mpn_post_backward(precision_t* __restrict__ grad_combined,
     grad_hw[idx] = from_float(go * (1.0f - s));
 }
 
-// Reverse scan for warp (b, i). G = dL/dM_t (row i) is carried in registers;
-// truncated BPTT: G = 0 after the last step, and nothing flows into M_0.
-// Per step t (descending), with M~ = M~_{t-1} from m_cache:
+// Reverse scan. Block = MPN_WARPS_PER_BLOCK warps = that many consecutive rows
+// of one agent (H % MPN_WARPS_PER_BLOCK == 0); warp w owns row i. G = dL/dM_t
+// (row i) is carried in registers; truncated BPTT: G = 0 after the last step,
+// and nothing flows into M_0. Chunks of C steps are processed last to first:
+// rebuild M~_{t-1} for the chunk from its checkpoint (no reduction needed:
+// h_t comes from the stored a_t), then walk the chunk backwards. Per step t:
 //   dh   = grad_combined[a-half] + c * (G x_t)_i
 //   da   = dh * (1 - h^2)                       -> grad_combined[a-half]
-//   dx_mod[t, j] += c*G_ij*h_i + W_ij*M~_ij*da_i   (f32 atomics across rows)
+//   dx_mod[t, j] += c*G_ij*h_i + W_ij*M~_ij*da_i   (block sum, then f32 atomic)
 //   dW_a[i, j]   += da_i * x_j * M~_ij              (summed in registers)
 //   dlambda += sum_j G_ij*M~_ij,  dc += h_i * (G x_t)_i
 //   G <- (1 - d_t) * (lambda*G + W_ij*da_i*x_j)
 // The unmodulated terms (da x^T for dW, W^T da for dx) are left to the GEMMs.
-template <int K>
-__global__ void mpn_scan_backward(precision_t* __restrict__ grad_combined,
+// Dynamic shared memory: MPN_WARPS_PER_BLOCK * H floats.
+template <int K, int C>
+__global__ void __launch_bounds__(32 * MPN_WARPS_PER_BLOCK)
+mpn_scan_backward(precision_t* __restrict__ grad_combined,
         float* __restrict__ dx_mod, float* __restrict__ dw_mod,
         float* __restrict__ scal_acc, const precision_t* __restrict__ combined,
-        const precision_t* __restrict__ m_cache, const precision_t* __restrict__ x,
+        const precision_t* __restrict__ m_ckpt, const precision_t* __restrict__ x,
         const precision_t* __restrict__ terminals, const precision_t* __restrict__ W,
         const precision_t* __restrict__ scal, int B, int T, int H) {
-    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    extern __shared__ float red[];  // [MPN_WARPS_PER_BLOCK][H]
+    int wib = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
-    if (warp >= B * H) {
-        return;  // warp-uniform
-    }
+    // Grid is exactly B*H/MPN_WARPS_PER_BLOCK blocks: every warp is live, and
+    // all warps of a block share b, T and the chunk loop (needed for syncthreads).
+    int warp = blockIdx.x * MPN_WARPS_PER_BLOCK + wib;
     int b = warp / H, i = warp % H;
     float lam, c;
     mpn_coeffs(scal, H, &lam, &c);
 
-    float w[K], g[K], dw[K], xv[K], mp[K];
+    float w[K], g[K], dw[K], xv[K];
+    float mt[C][K];  // rebuilt M~_{t-1} for the current chunk
     #pragma unroll
     for (int k = 0; k < K; k++) {
         w[k] = to_float(W[(long)i * H + lane + 32 * k]);
@@ -177,41 +200,83 @@ __global__ void mpn_scan_backward(precision_t* __restrict__ grad_combined,
     }
     float d_lam = 0.0f, d_c = 0.0f;
 
-    for (int t = T - 1; t >= 0; t--) {
-        long bt = (long)b * T + t;
-        long xrow = bt * H;
-        long crow = (bt * H + i) * H;
-        long ai = bt * 2 * H + i;
-        float h = tanhf(to_float(combined[ai]));
-        float dh_out = to_float(grad_combined[ai]);
-        float gx_part = 0.0f;
+    int NC = (T + C - 1) / C;
+    for (int n = NC - 1; n >= 0; n--) {
+        int t0 = n * C;
+        int len = min(C, T - t0);
+
+        // Rebuild: same ops as mpn_scan_forward from the checkpoint.
+        float m[K];
+        long crow = (((long)b * NC + n) * H + i) * H;
         #pragma unroll
         for (int k = 0; k < K; k++) {
-            int j = lane + 32 * k;
-            xv[k] = to_float(x[xrow + j]);
-            mp[k] = to_float(m_cache[crow + j]);
-            gx_part += g[k] * xv[k];
-            d_lam += g[k] * mp[k];
-        }
-        // Shuffle syncs the warp: all lanes read grad_combined[ai] before lane 0 writes.
-        float gx = mpn_warp_sum(gx_part);
-        float da = (dh_out + c * gx) * (1.0f - h * h);
-        if (lane == 0) {
-            grad_combined[ai] = from_float(da);
-            d_c += h * gx;
+            m[k] = to_float(m_ckpt[crow + lane + 32 * k]);
         }
         #pragma unroll
-        for (int k = 0; k < K; k++) {
-            int j = lane + 32 * k;
-            atomicAdd(&dx_mod[xrow + j], c * g[k] * h + w[k] * mp[k] * da);
-            dw[k] += da * xv[k] * mp[k];
-            g[k] = lam * g[k] + w[k] * da * xv[k];
+        for (int s = 0; s < C; s++) {
+            if (s < len) {
+                int t = t0 + s;
+                long bt = (long)b * T + t;
+                bool reset = terminals != NULL && to_float(terminals[b * T + t]) != 0.0f;
+                float h = tanhf(to_float(combined[bt * 2 * H + i]));
+                #pragma unroll
+                for (int k = 0; k < K; k++) {
+                    if (reset) {
+                        m[k] = 0.0f;
+                    }
+                    mt[s][k] = m[k];
+                    m[k] = mpn_hebb(m[k], lam, c, h, to_float(x[bt * H + lane + 32 * k]));
+                }
+            }
         }
-        // M~_{t-1} was reset to 0 before step t: no flow into earlier state.
-        if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
+
+        #pragma unroll
+        for (int s = C - 1; s >= 0; s--) {
+            if (s >= len) {
+                continue;  // block-uniform
+            }
+            int t = t0 + s;
+            long bt = (long)b * T + t;
+            long xrow = bt * H;
+            long ai = bt * 2 * H + i;
+            float h = tanhf(to_float(combined[ai]));
+            float dh_out = to_float(grad_combined[ai]);
+            float gx_part = 0.0f;
             #pragma unroll
             for (int k = 0; k < K; k++) {
-                g[k] = 0.0f;
+                xv[k] = to_float(x[xrow + lane + 32 * k]);
+                gx_part += g[k] * xv[k];
+                d_lam += g[k] * mt[s][k];
+            }
+            // Shuffle syncs the warp: all lanes read grad_combined[ai] before lane 0 writes.
+            float gx = mpn_warp_sum(gx_part);
+            float da = (dh_out + c * gx) * (1.0f - h * h);
+            if (lane == 0) {
+                grad_combined[ai] = from_float(da);
+                d_c += h * gx;
+            }
+            #pragma unroll
+            for (int k = 0; k < K; k++) {
+                red[wib * H + lane + 32 * k] = c * g[k] * h + w[k] * mt[s][k] * da;
+                dw[k] += da * xv[k] * mt[s][k];
+                g[k] = lam * g[k] + w[k] * da * xv[k];
+            }
+            __syncthreads();
+            for (int j = threadIdx.x; j < H; j += blockDim.x) {
+                float sum = 0.0f;
+                #pragma unroll
+                for (int r = 0; r < MPN_WARPS_PER_BLOCK; r++) {
+                    sum += red[r * H + j];
+                }
+                atomicAdd(&dx_mod[xrow + j], sum);
+            }
+            __syncthreads();  // red is rewritten next step
+            // M~_{t-1} was reset to 0 before step t: no flow into earlier state.
+            if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
+                #pragma unroll
+                for (int k = 0; k < K; k++) {
+                    g[k] = 0.0f;
+                }
             }
         }
     }
@@ -252,14 +317,15 @@ static dim3 mpn_scan_grid(int B, int H) {
     return dim3((unsigned)((warps + MPN_WARPS_PER_BLOCK - 1) / MPN_WARPS_PER_BLOCK));
 }
 
-static void mpn_launch_scan_forward(precision_t* combined, precision_t* m_cache,
+static void mpn_launch_scan_forward(precision_t* combined, precision_t* m_ckpt,
         const precision_t* x, const precision_t* state_in, precision_t* state_out,
         const precision_t* terminals, const precision_t* W, const precision_t* scal,
         int B, int T, int H, cudaStream_t stream) {
     dim3 grid = mpn_scan_grid(B, H), block(32 * MPN_WARPS_PER_BLOCK);
     switch (H / 32) {
 #define MPN_CASE(K) case K: mpn_scan_forward<K><<<grid, block, 0, stream>>>( \
-        combined, m_cache, x, state_in, state_out, terminals, W, scal, B, T, H); break;
+        combined, m_ckpt, x, state_in, state_out, terminals, W, scal, B, T, H, \
+        mpn_chunk(H)); break;
     MPN_K_CASES(MPN_CASE)
 #undef MPN_CASE
     default:
@@ -269,13 +335,15 @@ static void mpn_launch_scan_forward(precision_t* combined, precision_t* m_cache,
 
 static void mpn_launch_scan_backward(precision_t* grad_combined, float* dx_mod,
         float* dw_mod, float* scal_acc, const precision_t* combined,
-        const precision_t* m_cache, const precision_t* x, const precision_t* terminals,
+        const precision_t* m_ckpt, const precision_t* x, const precision_t* terminals,
         const precision_t* W, const precision_t* scal, int B, int T, int H,
         cudaStream_t stream) {
+    // Blocks must not straddle agents: H % MPN_WARPS_PER_BLOCK == 0 (H >= 32).
     dim3 grid = mpn_scan_grid(B, H), block(32 * MPN_WARPS_PER_BLOCK);
+    size_t smem = (size_t)MPN_WARPS_PER_BLOCK * H * sizeof(float);
     switch (H / 32) {
-#define MPN_CASE(K) case K: mpn_scan_backward<K><<<grid, block, 0, stream>>>( \
-        grad_combined, dx_mod, dw_mod, scal_acc, combined, m_cache, x, terminals, \
+#define MPN_CASE(K) case K: mpn_scan_backward<K, 32 / K><<<grid, block, smem, stream>>>( \
+        grad_combined, dx_mod, dw_mod, scal_acc, combined, m_ckpt, x, terminals, \
         W, scal, B, T, H); break;
     MPN_K_CASES(MPN_CASE)
 #undef MPN_CASE
@@ -291,7 +359,7 @@ struct MPNActivations {
     // Training
     Prec* saved_inputs;   // (B, TT, H)[num_layers]
     Prec* combined_bufs;  // (B*TT, 2H)[num_layers] W x; a-half becomes a_t in the scan
-    Prec* m_cache;        // (B, TT, H*H)[num_layers] post-reset M~_{t-1}
+    Prec* m_ckpt;         // (B, ceil(TT/C), H*H)[num_layers] M every C steps
     Prec* outs;           // (B, TT, H)[num_layers]
     Prec grad_combined;   // (B*TT, 2H) [dL/da | dL/dg]
     Prec grad_hw;         // (B, TT, H) highway dx
@@ -311,7 +379,8 @@ void mpn_reg_train(void* w, void* activations,
     int H = m->hidden, TT = m->horizon, B = B_TT / TT, L = m->num_layers;
     a->saved_inputs = (Prec*)calloc(L, sizeof(Prec));
     a->combined_bufs = (Prec*)calloc(L, sizeof(Prec));
-    a->m_cache = (Prec*)calloc(L, sizeof(Prec));
+    a->m_ckpt = (Prec*)calloc(L, sizeof(Prec));
+    int NC = (TT + mpn_chunk(H) - 1) / mpn_chunk(H);
     a->outs = (Prec*)calloc(L, sizeof(Prec));
     a->wgrad_scratch = (Prec*)calloc(L, sizeof(Prec));
     a->sgrad_scratch = (Prec*)calloc(L, sizeof(Prec));
@@ -330,21 +399,21 @@ void mpn_reg_train(void* w, void* activations,
     for (int i = 0; i < L; i++) {
         a->saved_inputs[i]  = {.shape = {B, TT, H}};
         a->combined_bufs[i] = {.shape = {B_TT, 2 * H}};
-        a->m_cache[i]       = {.shape = {B, TT, (long)H * H}};
+        a->m_ckpt[i]        = {.shape = {B, NC, (long)H * H}};
         a->outs[i]          = {.shape = {B, TT, H}};
         a->wgrad_scratch[i] = {.shape = {2 * H, H}};
         a->sgrad_scratch[i] = {.shape = {MPN_SCALARS}};
         alloc_register(acts, &a->saved_inputs[i]);
         alloc_register(acts, &a->combined_bufs[i]);
-        alloc_register(acts, &a->m_cache[i]);
+        alloc_register(acts, &a->m_ckpt[i]);
         alloc_register(acts, &a->outs[i]);
         // Grads only, in param order (W, scalars per layer): Muon assumes it.
         alloc_register(grads, &a->wgrad_scratch[i]);
         alloc_register(grads, &a->sgrad_scratch[i]);
     }
-    double gb = (double)L * B_TT * H * H * sizeof(precision_t) / 1e9;
-    fprintf(stderr, "mpn: plastic-state training cache %.2f GB (%d layers x %d x %dx%d)\n",
-        gb, L, B_TT, H, H);
+    double gb = (double)L * B * NC * H * H * sizeof(precision_t) / 1e9;
+    fprintf(stderr, "mpn: plastic-state checkpoints %.2f GB (%d layers x %d x %d x %dx%d, "
+        "every %d steps)\n", gb, L, B, NC, H, H, mpn_chunk(H));
 }
 
 void mpn_reg_rollout(void* weights, void* activations,
@@ -392,7 +461,7 @@ Prec mpn_forward_train(void* w, Prec x, Prec state, Prec terminals,
         puf_copy(&a->saved_inputs[i], &x, stream);
         Prec state_i = mpn_state_layer(state, i, agent_off, B);
         puf_mm(&a->saved_inputs[i], &m->weights[i], &a->combined_bufs[i], stream);
-        mpn_launch_scan_forward(a->combined_bufs[i].data, a->m_cache[i].data,
+        mpn_launch_scan_forward(a->combined_bufs[i].data, a->m_ckpt[i].data,
             a->saved_inputs[i].data, state_i.data, NULL, a->terminals,
             m->weights[i].data, m->scalars[i].data, B, TT, H, stream);
         mpn_post<<<grid_size(B * TT * H), BLOCK_SIZE, 0, stream>>>(
@@ -417,7 +486,7 @@ Prec mpn_backward(void* w, Prec grad, void* activations, cudaStream_t stream) {
         cudaMemsetAsync(a->dw_mod.data, 0, numel(a->dw_mod.shape) * sizeof(float), stream);
         float* acc = a->scal_acc.data + 2 * i;
         mpn_launch_scan_backward(a->grad_combined.data, a->dx_mod.data, a->dw_mod.data,
-            acc, a->combined_bufs[i].data, a->m_cache[i].data, a->saved_inputs[i].data,
+            acc, a->combined_bufs[i].data, a->m_ckpt[i].data, a->saved_inputs[i].data,
             a->terminals, m->weights[i].data, m->scalars[i].data, B, TT, H, stream);
         // dW = [plastic dW_a ; 0] + grad_combined^T x (on main: it accumulates
         // onto the plastic term, so it cannot run before the scan finishes).
