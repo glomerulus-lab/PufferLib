@@ -241,10 +241,9 @@ $$
 for the whole horizon, and needs no cross-warp sync. The scans are templated on
 $K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
 unmodulated terms ($\partial a\, x^\top$ for $\partial W$, $W^\top \partial a$
-for $\partial x$) go through the usual GEMMs. In the backward, a block of 8
-warps covers 8 rows of one agent and sums its $\partial x$ contributions in
-shared memory before one f32 atomic per column; $\partial W_a$ uses f32
-atomics once per warp.
+for $\partial x$) go through the usual GEMMs; the plastic terms that sum
+across rows ($\partial x$, per lane) or agents ($\partial W_a$, once per warp)
+use f32 atomics.
 
 **Checkpointing.** The forward saves $M$ only every $C = 1024/H$ steps
 ($C = 8$ at $H = 128$). The backward walks the chunks last to first and

@@ -18,10 +18,9 @@
 // Training saves M only every C = 1024/H steps (checkpoints, (B, ceil(T/C),
 // H*H)). The backward scan rebuilds each chunk's C states in registers from its
 // checkpoint and the stored a_t, so it needs no per-step cache. mpn_hebb keeps
-// the rebuild bit-identical to the forward. In the backward, the 8 warps of a
-// block are 8 rows of one agent: they sum their dx contributions in shared
-// memory before one f32 atomic per column; dW_a of the plastic term uses f32
-// atomics once per warp.
+// the rebuild bit-identical to the forward. The backward adds each lane's dx
+// contributions with f32 atomics; dW_a of the plastic term uses f32 atomics
+// once per warp.
 // Included from algo.cu; selected with [policy] network = mpn.
 #include "mpn_common.cu"
 
@@ -158,20 +157,18 @@ __global__ void mpn_post_backward(precision_t* __restrict__ grad_combined,
     grad_hw[idx] = from_float(go * (1.0f - s));
 }
 
-// Reverse scan. Block = MPN_WARPS_PER_BLOCK warps = that many consecutive rows
-// of one agent (H % MPN_WARPS_PER_BLOCK == 0); warp w owns row i. G = dL/dM_t
+// Reverse scan for warp (b, i). G = dL/dM_t
 // (row i) is carried in registers; truncated BPTT: G = 0 after the last step,
 // and nothing flows into M_0. Chunks of C steps are processed last to first:
 // rebuild M~_{t-1} for the chunk from its checkpoint (no reduction needed:
 // h_t comes from the stored a_t), then walk the chunk backwards. Per step t:
 //   dh   = grad_combined[a-half] + c * (G x_t)_i
 //   da   = dh * (1 - h^2)                       -> grad_combined[a-half]
-//   dx_mod[t, j] += c*G_ij*h_i + W_ij*M~_ij*da_i   (block sum, then f32 atomic)
+//   dx_mod[t, j] += c*G_ij*h_i + W_ij*M~_ij*da_i   (f32 atomics across rows)
 //   dW_a[i, j]   += da_i * x_j * M~_ij              (summed in registers)
 //   dlambda += sum_j G_ij*M~_ij,  dc += h_i * (G x_t)_i
 //   G <- (1 - d_t) * (lambda*G + W_ij*da_i*x_j)
 // The unmodulated terms (da x^T for dW, W^T da for dx) are left to the GEMMs.
-// Dynamic shared memory: MPN_WARPS_PER_BLOCK * H floats.
 template <int K, int C>
 __global__ void __launch_bounds__(32 * MPN_WARPS_PER_BLOCK)
 mpn_scan_backward(precision_t* __restrict__ grad_combined,
@@ -180,12 +177,11 @@ mpn_scan_backward(precision_t* __restrict__ grad_combined,
         const precision_t* __restrict__ m_ckpt, const precision_t* __restrict__ x,
         const precision_t* __restrict__ terminals, const precision_t* __restrict__ W,
         const precision_t* __restrict__ scal, int B, int T, int H) {
-    extern __shared__ float red[];  // [MPN_WARPS_PER_BLOCK][H]
-    int wib = threadIdx.x >> 5;
+    int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    // Grid is exactly B*H/MPN_WARPS_PER_BLOCK blocks: every warp is live, and
-    // all warps of a block share b, T and the chunk loop (needed for syncthreads).
-    int warp = blockIdx.x * MPN_WARPS_PER_BLOCK + wib;
+    if (warp >= B * H) {
+        return;  // warp-uniform
+    }
     int b = warp / H, i = warp % H;
     float lam, c;
     mpn_coeffs(scal, H, &lam, &c);
@@ -233,7 +229,7 @@ mpn_scan_backward(precision_t* __restrict__ grad_combined,
         #pragma unroll
         for (int s = C - 1; s >= 0; s--) {
             if (s >= len) {
-                continue;  // block-uniform
+                continue;  // warp-uniform
             }
             int t = t0 + s;
             long bt = (long)b * T + t;
@@ -257,20 +253,11 @@ mpn_scan_backward(precision_t* __restrict__ grad_combined,
             }
             #pragma unroll
             for (int k = 0; k < K; k++) {
-                red[wib * H + lane + 32 * k] = c * g[k] * h + w[k] * mt[s][k] * da;
+                atomicAdd(&dx_mod[xrow + lane + 32 * k],
+                    c * g[k] * h + w[k] * mt[s][k] * da);
                 dw[k] += da * xv[k] * mt[s][k];
                 g[k] = lam * g[k] + w[k] * da * xv[k];
             }
-            __syncthreads();
-            for (int j = threadIdx.x; j < H; j += blockDim.x) {
-                float sum = 0.0f;
-                #pragma unroll
-                for (int r = 0; r < MPN_WARPS_PER_BLOCK; r++) {
-                    sum += red[r * H + j];
-                }
-                atomicAdd(&dx_mod[xrow + j], sum);
-            }
-            __syncthreads();  // red is rewritten next step
             // M~_{t-1} was reset to 0 before step t: no flow into earlier state.
             if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
                 #pragma unroll
@@ -338,11 +325,9 @@ static void mpn_launch_scan_backward(precision_t* grad_combined, float* dx_mod,
         const precision_t* m_ckpt, const precision_t* x, const precision_t* terminals,
         const precision_t* W, const precision_t* scal, int B, int T, int H,
         cudaStream_t stream) {
-    // Blocks must not straddle agents: H % MPN_WARPS_PER_BLOCK == 0 (H >= 32).
     dim3 grid = mpn_scan_grid(B, H), block(32 * MPN_WARPS_PER_BLOCK);
-    size_t smem = (size_t)MPN_WARPS_PER_BLOCK * H * sizeof(float);
     switch (H / 32) {
-#define MPN_CASE(K) case K: mpn_scan_backward<K, 32 / K><<<grid, block, smem, stream>>>( \
+#define MPN_CASE(K) case K: mpn_scan_backward<K, 32 / K><<<grid, block, 0, stream>>>( \
         grad_combined, dx_mod, dw_mod, scal_acc, combined, m_ckpt, x, terminals, \
         W, scal, B, T, H); break;
     MPN_K_CASES(MPN_CASE)
