@@ -239,7 +239,7 @@ $$
 **Kernels.** Row $i$ of $M$ only needs $x_t$ and $h_{t,i}$, so one warp owns one
 (agent, row), keeps that row of $M$ (forward) or $G$ (backward) in registers
 for the whole horizon, and needs no cross-warp sync. The backward gives each
-warp $R$ rows of one agent ($R = 4$ for $H \le 128$, 2 at 256, else 1) so
+warp $R$ rows of one agent ($R = 4$ for $H \le 64$, 2 at 128, else 1) so
 they share the loads of $x_t$ and sum their $\partial x$ contributions in
 registers before one atomic per column. The scans are templated on
 $K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
