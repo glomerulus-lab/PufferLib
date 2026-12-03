@@ -170,6 +170,8 @@ def build_cuda(bf16):
     lib.mpn_init.restype = ctypes.c_int
     lib.mpn_set_bwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.mpn_set_bwd_rows.restype = ctypes.c_int
+    lib.mpn_set_fwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.mpn_set_fwd_rows.restype = ctypes.c_int
     lib.mpn_param_elems.restype = ctypes.c_long
     lib.mpn_grad_elems.restype = ctypes.c_long
     lib.mpn_lambda_max.restype = ctypes.c_float
@@ -198,7 +200,8 @@ def run_cuda(rep, bf16, net, lib, rows=0):
     dev = "cuda"
     tag = f"{'bf16' if bf16 else 'cuda'} {net}"
     if net == "full":
-        tag += f" rows={lib.mpn_set_bwd_rows(rows, H)}"
+        fr, br = lib.mpn_set_fwd_rows(rows, H), lib.mpn_set_bwd_rows(rows, H)
+        tag += f" rows fwd={fr} bwd={br}"
 
     print(f"[{tag}] layout + init")
     expect = L * (2 * H * H + NSCAL)
@@ -371,9 +374,10 @@ if __name__ == "__main__":
     if "cuda" in modes:
         lib = build_cuda(bf16=False)
         for net in nets:
-            # Full MPN: check every compiled backward rows-per-warp at H=64.
+            # Full MPN: check every compiled rows-per-warp (fwd and bwd) at H=64.
             for rows in ((1, 2, 4) if net == "full" else (0,)):
                 run_cuda(rep, False, net, lib, rows)
+            lib.mpn_set_fwd_rows(0, 64)
             lib.mpn_set_bwd_rows(0, 64)
     if "bf16" in modes:
         lib = build_cuda(bf16=True)

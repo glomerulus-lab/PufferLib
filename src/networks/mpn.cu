@@ -10,11 +10,11 @@
 // Only W_a is plastic; the gate is static. W x is one time-parallel GEMM and
 // the sequential scan only adds (W_a ⊙ M~) x and updates M.
 //
-// Rows of M are independent given x: row i needs only x_t and h_{t,i}. In
-// the forward one warp owns one (agent, row) and keeps that row of M (and of
-// W_a) in registers for the whole T loop; the backward gives each warp R rows
-// of one agent (mpn_bwd_rows) so they share x loads. No cross-warp sync. Lane
-// l holds columns j = l + 32k for k < K = H/32.
+// Rows of M are independent given x: row i needs only x_t and h_{t,i}. Each
+// warp owns R consecutive rows of one agent (mpn_fwd_rows / mpn_bwd_rows),
+// keeps those rows of M (forward) or dL/dM (backward) and of W_a in registers
+// for the whole T loop, and shares the x_t loads across them. No cross-warp
+// sync. Lane l holds columns j = l + 32k for k < K = H/32.
 //
 // Training stores every post-reset M~_{t-1} (B, T, H*H) for the backward
 // scan. Cross-row sums in the backward (dx and dW of the plastic term) use
@@ -23,8 +23,6 @@
 #include "mpn_common.cu"
 
 #define MPN_WARPS_PER_BLOCK 8
-// Hidden sizes with a compiled scan: 32 * {1, 2, 4, 8, 16, 32}.
-#define MPN_K_CASES(X) X(1) X(2) X(4) X(8) X(16) X(32)
 
 static bool mpn_hidden_supported(int H) {
     if (H % 32 != 0) {
@@ -41,16 +39,18 @@ __device__ __forceinline__ float mpn_warp_sum(float v) {
     return v;
 }
 
-// Scan over T for warp (b, i).
+// Scan over T. Each warp owns R consecutive rows i0..i0+R-1 of one agent b
+// (keeping those rows of M and W_a in registers), so x_t is loaded once for all
+// R rows and the R row reductions run interleaved.
 // combined (B*T, 2H) holds W x on entry; its a-half is overwritten with
 //   a_t = W_a x_t + (W_a ⊙ M~) x_t, rounded to precision_t. h uses the rounded a
 // so the Hebbian update and the output gate (mpn_post) see the same value.
 // M is rounded to precision_t every step so training reproduces the state
 // sequence rollout stores. state_in (B, H*H) is M_0 (row-major M[i][j]).
 // m_cache (B, T, H*H) gets M~_{t-1} when non-null (training). state_out gets
-// M_T when non-null (rollout; may alias state_in since each warp reads its row
-// before writing it). terminals (B, T) may be null.
-template <int K>
+// M_T when non-null (rollout; may alias state_in since each warp reads its rows
+// before writing them). terminals (B, T) may be null.
+template <int K, int R>
 __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
         precision_t* __restrict__ m_cache, const precision_t* __restrict__ x,
         const precision_t* state_in, precision_t* state_out,
@@ -58,65 +58,94 @@ __global__ void mpn_scan_forward(precision_t* __restrict__ combined,
         const precision_t* __restrict__ scal, int B, int T, int H) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    if (warp >= B * H) {
+    int groups = H / R;  // row groups per agent
+    if (warp >= B * groups) {
         return;  // warp-uniform
     }
-    int b = warp / H, i = warp % H;
+    int b = warp / groups, i0 = (warp % groups) * R;
     float lam, c;
     mpn_coeffs(scal, H, &lam, &c);
 
-    float w[K], m[K], xv[K];
-    long srow = ((long)b * H + i) * H;
+    float w[R][K], m[R][K], xv[K];
+    long srow = ((long)b * H + i0) * H;  // R consecutive state rows
     #pragma unroll
-    for (int k = 0; k < K; k++) {
-        int j = lane + 32 * k;
-        w[k] = to_float(W[(long)i * H + j]);
-        m[k] = to_float(state_in[srow + j]);
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int k = 0; k < K; k++) {
+            int j = lane + 32 * k;
+            w[r][k] = to_float(W[(long)(i0 + r) * H + j]);
+            m[r][k] = to_float(state_in[srow + (long)r * H + j]);
+        }
     }
 
     for (int t = 0; t < T; t++) {
         // terminal[t] and observation[t] are emitted together after the prior step.
         if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
             #pragma unroll
-            for (int k = 0; k < K; k++) {
-                m[k] = 0.0f;
+            for (int r = 0; r < R; r++) {
+                #pragma unroll
+                for (int k = 0; k < K; k++) {
+                    m[r][k] = 0.0f;
+                }
             }
         }
         long bt = (long)b * T + t;
         long xrow = bt * H;
-        long ai = bt * 2 * H + i;
-        float base = to_float(combined[ai]);
-        float part = 0.0f;
+        long arow = bt * 2 * H + i0;  // a-half entries of rows i0..i0+R-1
         #pragma unroll
         for (int k = 0; k < K; k++) {
-            int j = lane + 32 * k;
-            xv[k] = to_float(x[xrow + j]);
-            part += w[k] * m[k] * xv[k];
+            xv[k] = to_float(x[xrow + lane + 32 * k]);
         }
-        if (m_cache != NULL) {
-            long crow = (bt * H + i) * H;
+        float base[R], part[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            base[r] = to_float(combined[arow + r]);
+            part[r] = 0.0f;
             #pragma unroll
             for (int k = 0; k < K; k++) {
-                m_cache[crow + lane + 32 * k] = from_float(m[k]);
+                part[r] += w[r][k] * m[r][k] * xv[k];
             }
         }
-        // The shuffle reduction syncs the warp, so every lane has read
-        // combined[ai] before lane 0 overwrites it.
-        float a = to_float(from_float(base + mpn_warp_sum(part)));
-        float h = tanhf(a);
-        if (lane == 0) {
-            combined[ai] = from_float(a);
+        if (m_cache != NULL) {
+            long crow = (bt * H + i0) * H;
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                #pragma unroll
+                for (int k = 0; k < K; k++) {
+                    m_cache[crow + (long)r * H + lane + 32 * k] = from_float(m[r][k]);
+                }
+            }
+        }
+        // R interleaved warp sums. The shuffles sync the warp, so every lane
+        // has read combined[arow + r] before any lane overwrites it.
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                part[r] += __shfl_xor_sync(0xffffffff, part[r], off);
+            }
         }
         #pragma unroll
-        for (int k = 0; k < K; k++) {
-            m[k] = to_float(from_float(lam * m[k] + c * h * xv[k]));
+        for (int r = 0; r < R; r++) {
+            float a = to_float(from_float(base[r] + part[r]));
+            float h = tanhf(a);
+            if (lane == r) {
+                combined[arow + r] = from_float(a);
+            }
+            #pragma unroll
+            for (int k = 0; k < K; k++) {
+                m[r][k] = to_float(from_float(lam * m[r][k] + c * h * xv[k]));
+            }
         }
     }
 
     if (state_out != NULL) {
         #pragma unroll
-        for (int k = 0; k < K; k++) {
-            state_out[srow + lane + 32 * k] = from_float(m[k]);
+        for (int r = 0; r < R; r++) {
+            #pragma unroll
+            for (int k = 0; k < K; k++) {
+                state_out[srow + (long)r * H + lane + 32 * k] = from_float(m[r][k]);
+            }
         }
     }
 }
@@ -283,41 +312,62 @@ __global__ void mpn_dx_finalize(precision_t* __restrict__ dx,
     dx[idx] = from_float(to_float(dx[idx]) + to_float(grad_hw[idx]) + dx_mod[idx]);
 }
 
-static dim3 mpn_scan_grid(int B, int H) {
-    long warps = (long)B * H;
+// Rows per warp in the forward and backward scans. 0 = default for the hidden
+// size; tests/bench_mpn.py overrides them through the test harness.
+static int g_mpn_fwd_rows = 0;
+static int g_mpn_bwd_rows = 0;
+
+// R actually used: the request, or the default R=2, limited to the compiled
+// (K, R) pairs: R in {1, 2, 4} for H <= 256, R = 1 above.
+static int mpn_rows(int requested, int H) {
+    int K = H / 32;
+    int r = requested > 0 ? requested : 2;
+    if (K > 8 || (r != 1 && r != 2 && r != 4)) {
+        r = 1;
+    }
+    return r;
+}
+
+// Forward default: R=2 for now (tune with bench_mpn.py --fwd-rows).
+static int mpn_fwd_rows(int H) {
+    return mpn_rows(g_mpn_fwd_rows, H);
+}
+
+// Backward default. Measured (bench_mpn, bf16, RTX 3060, train bwd per
+// minibatch, R = 1 / 2 / 4): H=64 2.32 / 2.28 / 2.54 ms, H=128 6.73 / 5.09 /
+// 6.17 ms, H=256 22.96 / 19.73 / - ms. R=2 wherever it is compiled (H <= 256).
+static int mpn_bwd_rows(int H) {
+    return mpn_rows(g_mpn_bwd_rows, H);
+}
+
+static dim3 mpn_scan_grid(int B, int H, int R) {
+    long warps = (long)B * (H / R);
     return dim3((unsigned)((warps + MPN_WARPS_PER_BLOCK - 1) / MPN_WARPS_PER_BLOCK));
 }
+
+// Instantiated (K, R) pairs; DO(K, R) is called for each.
+#define MPN_KR_CASES(DO) \
+    DO(1, 1) DO(1, 2) DO(1, 4) \
+    DO(2, 1) DO(2, 2) DO(2, 4) \
+    DO(4, 1) DO(4, 2) DO(4, 4) \
+    DO(8, 1) DO(8, 2) DO(8, 4) \
+    DO(16, 1) DO(32, 1)
 
 static void mpn_launch_scan_forward(precision_t* combined, precision_t* m_cache,
         const precision_t* x, const precision_t* state_in, precision_t* state_out,
         const precision_t* terminals, const precision_t* W, const precision_t* scal,
         int B, int T, int H, cudaStream_t stream) {
-    dim3 grid = mpn_scan_grid(B, H), block(32 * MPN_WARPS_PER_BLOCK);
-    switch (H / 32) {
-#define MPN_CASE(K) case K: mpn_scan_forward<K><<<grid, block, 0, stream>>>( \
-        combined, m_cache, x, state_in, state_out, terminals, W, scal, B, T, H); break;
-    MPN_K_CASES(MPN_CASE)
-#undef MPN_CASE
-    default:
-        assert(0 && "mpn: unsupported hidden size");
+    int K = H / 32, R = mpn_fwd_rows(H);
+    dim3 grid = mpn_scan_grid(B, H, R), block(32 * MPN_WARPS_PER_BLOCK);
+#define MPN_FWD(KK, RR) \
+    if (K == KK && R == RR) { \
+        mpn_scan_forward<KK, RR><<<grid, block, 0, stream>>>(combined, m_cache, x, \
+            state_in, state_out, terminals, W, scal, B, T, H); \
+        return; \
     }
-}
-
-// Rows per warp in the backward scan. 0 = default for the hidden size;
-// tests/bench_mpn.py overrides it through the test harness.
-static int g_mpn_bwd_rows = 0;
-
-// Default rows per warp. Measured (bench_mpn, bf16, RTX 3060, train bwd per
-// minibatch, R = 1 / 2 / 4): H=64 2.32 / 2.28 / 2.54 ms, H=128 6.73 / 5.09 /
-// 6.17 ms, H=256 22.96 / 19.73 / - ms. R=2 wherever it is compiled (H <= 256).
-static int mpn_bwd_rows(int H) {
-    int K = H / 32;
-    int r = g_mpn_bwd_rows > 0 ? g_mpn_bwd_rows : (K <= 8 ? 2 : 1);
-    // Compiled (K, R): R in {1, 2, 4} for K <= 8, R = 1 above.
-    if (K > 8 || (r != 1 && r != 2 && r != 4)) {
-        r = 1;
-    }
-    return r;
+    MPN_KR_CASES(MPN_FWD)
+#undef MPN_FWD
+    assert(0 && "mpn: unsupported hidden size");
 }
 
 static void mpn_launch_scan_backward(precision_t* grad_combined, float* dx_mod,
@@ -326,20 +376,14 @@ static void mpn_launch_scan_backward(precision_t* grad_combined, float* dx_mod,
         const precision_t* W, const precision_t* scal, int B, int T, int H,
         cudaStream_t stream) {
     int K = H / 32, R = mpn_bwd_rows(H);
-    long warps = (long)B * (H / R);
-    dim3 grid((unsigned)((warps + MPN_WARPS_PER_BLOCK - 1) / MPN_WARPS_PER_BLOCK));
-    dim3 block(32 * MPN_WARPS_PER_BLOCK);
+    dim3 grid = mpn_scan_grid(B, H, R), block(32 * MPN_WARPS_PER_BLOCK);
 #define MPN_BWD(KK, RR) \
     if (K == KK && R == RR) { \
         mpn_scan_backward<KK, RR><<<grid, block, 0, stream>>>(grad_combined, dx_mod, \
             dw_mod, scal_acc, combined, m_cache, x, terminals, W, scal, B, T, H); \
         return; \
     }
-    MPN_BWD(1, 1) MPN_BWD(1, 2) MPN_BWD(1, 4)
-    MPN_BWD(2, 1) MPN_BWD(2, 2) MPN_BWD(2, 4)
-    MPN_BWD(4, 1) MPN_BWD(4, 2) MPN_BWD(4, 4)
-    MPN_BWD(8, 1) MPN_BWD(8, 2) MPN_BWD(8, 4)
-    MPN_BWD(16, 1) MPN_BWD(32, 1)
+    MPN_KR_CASES(MPN_BWD)
 #undef MPN_BWD
     assert(0 && "mpn: unsupported hidden size");
 }

@@ -42,6 +42,9 @@ def main():
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--float", action="store_true", help="fp32 build instead of bf16")
+    p.add_argument("--fwd-rows", default="0",
+                   help="mpn forward rows per warp to time, comma-separated "
+                        "(0 = default for the hidden size), e.g. 1,2,4")
     p.add_argument("--bwd-rows", default="0",
                    help="mpn backward rows per warp to time, comma-separated "
                         "(0 = default for the hidden size), e.g. 1,2,4")
@@ -58,6 +61,9 @@ def main():
     lib.mpn_time_rollout.restype = ctypes.c_float
     lib.mpn_set_bwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
     lib.mpn_set_bwd_rows.restype = ctypes.c_int
+    lib.mpn_set_fwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.mpn_set_fwd_rows.restype = ctypes.c_int
+    fwd_rows = [int(r) for r in args.fwd_rows.split(",")]
     bwd_rows = [int(r) for r in args.bwd_rows.split(",")]
 
     dev = "cuda"
@@ -71,14 +77,17 @@ def main():
     print(f"\nH={H} layers={L} horizon={T} minibatch={args.minibatch} "
           f"({B} segments) agents={args.agents} buffers={args.buffers} "
           f"{'fp32' if args.float else 'bf16'} on {torch.cuda.get_device_name()}")
-    print(f"{'network':<9} {'train fwd':>10} {'train bwd':>10} {'train/epoch':>12} "
+    print(f"{'network':<11} {'train fwd':>10} {'train bwd':>10} {'train/epoch':>12} "
           f"{'rollout step':>13} {'rollout/epoch':>14}")
 
-    runs = [(net, r) for net in nets for r in (bwd_rows if net == "mpn" else [0])]
-    for net, rows in runs:
+    runs = [(net, f, b) for net in nets
+            for f in (fwd_rows if net == "mpn" else [0])
+            for b in (bwd_rows if net == "mpn" else [0])]
+    for net, frows, brows in runs:
         label = net
         if net == "mpn":
-            label += f" r={lib.mpn_set_bwd_rows(rows, H)}"
+            label += (f" f{lib.mpn_set_fwd_rows(frows, H)}"
+                      f" b{lib.mpn_set_bwd_rows(brows, H)}")
         # Train shapes. The harness ties B to both train and rollout
         # activations, so rollout gets its own init below (it leaks the
         # previous allocations, which is fine for a one-shot benchmark).
@@ -101,7 +110,7 @@ def main():
 
         train_epoch = mb_per_epoch * (fwd.value + bwd.value) / 1000
         roll_epoch = T * args.buffers * roll / 1000
-        print(f"{label:<9} {fwd.value:>8.2f}ms {bwd.value:>8.2f}ms {train_epoch:>10.3f}s "
+        print(f"{label:<11} {fwd.value:>8.2f}ms {bwd.value:>8.2f}ms {train_epoch:>10.3f}s "
               f"{roll:>11.3f}ms {roll_epoch:>12.3f}s")
     print()
 

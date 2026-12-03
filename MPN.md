@@ -238,10 +238,11 @@ $$
 
 **Kernels.** Row $i$ of $M$ only needs $x_t$ and $h_{t,i}$, so one warp owns one
 (agent, row), keeps that row of $M$ (forward) or $G$ (backward) in registers
-for the whole horizon, and needs no cross-warp sync. The backward gives each
-warp $R$ rows of one agent ($R = 2$ for $H \le 256$, else 1; chosen with `tests/bench_mpn.py`) so
-they share the loads of $x_t$ and sum their $\partial x$ contributions in
-registers before one atomic per column. The scans are templated on
+for the whole horizon, and needs no cross-warp sync. Both scans give each
+warp $R$ rows of one agent ($R = 2$ for $H \le 256$, else 1; chosen with
+`tests/bench_mpn.py`), so the rows share the loads of $x_t$ and their
+reductions interleave; the backward also sums the rows' $\partial x$
+contributions in registers before one atomic per column. The scans are templated on
 $K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
 unmodulated terms ($\partial a\, x^\top$ for $\partial W$, $W^\top \partial a$
 for $\partial x$) go through the usual GEMMs; the plastic terms that sum across
