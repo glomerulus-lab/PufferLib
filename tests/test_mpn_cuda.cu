@@ -94,4 +94,71 @@ void mpn_rollout_step(void* out, void* x, void* state) {
     copy_dev(out, r.data, (long)g_B * g_H);
 }
 
+// ---- Timing (tests/bench_mpn.py). Mean ms per call of the network op alone,
+// via CUDA events on the default stream; no copies inside the timed loop.
+// These only go through g_net, so they work for any network, mingru included.
+
+static float time_calls(void (*op)(void*), void* ctx, int warmup, int iters) {
+    for (int i = 0; i < warmup; i++) {
+        op(ctx);
+    }
+    cudaEvent_t t0, t1;
+    cudaEventCreate(&t0);
+    cudaEventCreate(&t1);
+    cudaEventRecord(t0, 0);
+    for (int i = 0; i < iters; i++) {
+        op(ctx);
+    }
+    cudaEventRecord(t1, 0);
+    cudaEventSynchronize(t1);
+    float ms = 0.0f;
+    cudaEventElapsedTime(&ms, t0, t1);
+    cudaEventDestroy(t0);
+    cudaEventDestroy(t1);
+    return ms / iters;
+}
+
+struct BenchArgs {
+    Prec x, state, terminals, grad;
+};
+
+static void op_train_forward(void* p) {
+    BenchArgs* a = (BenchArgs*)p;
+    g_net.forward_train(g_w, a->x, a->state, a->terminals, g_ta, 0, 0);
+}
+
+static void op_train_backward(void* p) {
+    BenchArgs* a = (BenchArgs*)p;
+    g_net.backward(g_w, a->grad, g_ta, 0);
+    puf_dw_join(0);
+}
+
+static void op_rollout_step(void* p) {
+    BenchArgs* a = (BenchArgs*)p;
+    g_net.forward(g_w, a->x, a->state, g_ra, 0);
+}
+
+// x (B, T, H), state (L, B, S), terminals (B, T), grad (B, T, H).
+// Backward is timed after one forward (it only reads the forward's activations).
+void mpn_time_train(void* x, void* state, void* terminals, void* grad,
+        int warmup, int iters, float* fwd_ms, float* bwd_ms) {
+    BenchArgs a = {
+        .x = {.data = (precision_t*)x, .shape = {g_B, g_T, g_H}},
+        .state = {.data = (precision_t*)state, .shape = {g_L, g_B, g_S}},
+        .terminals = {.data = (precision_t*)terminals, .shape = {g_B, g_T}},
+        .grad = {.data = (precision_t*)grad, .shape = {g_B, g_T, g_H}},
+    };
+    *fwd_ms = time_calls(op_train_forward, &a, warmup, iters);
+    *bwd_ms = time_calls(op_train_backward, &a, warmup, iters);
+}
+
+// x (B, H), state (L, B, S) updated in place each call.
+float mpn_time_rollout(void* x, void* state, int warmup, int iters) {
+    BenchArgs a = {
+        .x = {.data = (precision_t*)x, .shape = {g_B, g_H}},
+        .state = {.data = (precision_t*)state, .shape = {g_L, g_B, g_S}},
+    };
+    return time_calls(op_rollout_step, &a, warmup, iters);
+}
+
 }
