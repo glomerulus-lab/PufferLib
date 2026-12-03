@@ -256,8 +256,17 @@ void alloc_register(Allocator* a, Int* t) {
 }
 
 void alloc_create(Allocator* alloc) {
-    assert(cudaMalloc(&alloc->mem, alloc->total_bytes) == cudaSuccess
-        && "alloc_create: cudaMalloc failed");
+    // Not inside assert(): the allocation must also happen under NDEBUG.
+    if (cudaMalloc(&alloc->mem, alloc->total_bytes) != cudaSuccess) {
+        cudaGetLastError();  // clear the sticky error before querying
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        fprintf(stderr, "alloc_create: cudaMalloc of %.2f GB failed (%.2f GB free of "
+            "%.2f GB). Reduce hidden_size, num_layers, total_agents or minibatch_size "
+            "(network = mpn keeps hidden_size^2 state per agent per layer).\n",
+            alloc->total_bytes / 1e9, free_b / 1e9, total_b / 1e9);
+        exit(1);
+    }
     cudaMemset(alloc->mem, 0, alloc->total_bytes);
     long offset = 0;
     for (int i = 0; i < alloc->num_regs; i++) {

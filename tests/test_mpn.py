@@ -19,8 +19,11 @@ Checks (per network):
       final state.
   bf16 (bf16 build):  rollout vs train parity and loose agreement with reference.
   cpu:                src/puffercpu.c rnn_forward() step vs reference.
+  wide (float build): the cuda checks at H = 128, 256, 512, 1024 with small
+      B and T, so every width's compiled scan is checked (cuda runs H=64);
+      full MPN at every compiled rows-per-warp for that width.
 
-Run: python tests/test_mpn.py [cuda] [bf16] [cpu] [pre] [full]
+Run: uv run python tests/test_mpn.py [cuda] [bf16] [cpu] [wide] [pre] [full]
      (default: all modes, both networks)
 """
 import ctypes
@@ -189,8 +192,8 @@ def ptr(t):
     return VP(t.data_ptr())
 
 
-def run_cuda(rep, bf16, net, lib, rows=0):
-    B, T, H, L = 6, 37, 64, 2
+def run_cuda(rep, bf16, net, lib, rows=0, dims=(6, 37, 64, 2)):
+    B, T, H, L = dims
     dt = torch.bfloat16 if bf16 else torch.float32
     assert lib.mpn_precision_bytes() == (2 if bf16 else 4)
     assert lib.mpn_num_scalars() == NSCAL
@@ -198,7 +201,7 @@ def run_cuda(rep, bf16, net, lib, rows=0):
     S = lib.mpn_init(B, T, H, L, 1234, NETWORK_ID[net])
     assert S == state_size(net, H), (S, net)
     dev = "cuda"
-    tag = f"{'bf16' if bf16 else 'cuda'} {net}"
+    tag = f"{'bf16' if bf16 else 'cuda'} {net} H={H}"
     if net == "full":
         fr, br = lib.mpn_set_fwd_rows(rows, H), lib.mpn_set_bwd_rows(rows, H)
         tag += f" rows fwd={fr} bwd={br}"
@@ -368,17 +371,27 @@ def run_cpu(rep, net, lib):
 
 if __name__ == "__main__":
     args = sys.argv[1:]
-    modes = [a for a in args if a in ("cuda", "bf16", "cpu")] or ["cuda", "bf16", "cpu"]
+    all_modes = ["cuda", "bf16", "cpu", "wide"]
+    modes = [a for a in args if a in all_modes] or all_modes
     nets = [a for a in args if a in ("pre", "full")] or ["pre", "full"]
     rep = Report()
-    if "cuda" in modes:
+    if "cuda" in modes or "wide" in modes:
         lib = build_cuda(bf16=False)
-        for net in nets:
-            # Full MPN: check every compiled rows-per-warp (fwd and bwd) at H=64.
-            for rows in ((1, 2, 4) if net == "full" else (0,)):
-                run_cuda(rep, False, net, lib, rows)
-            lib.mpn_set_fwd_rows(0, 64)
-            lib.mpn_set_bwd_rows(0, 64)
+        dims = []
+        if "cuda" in modes:
+            dims.append((6, 37, 64, 2))
+        if "wide" in modes:
+            # B=2 at H=1024 keeps the float64 full-MPN autograd under ~1 GB RAM.
+            dims += [(3, 9, 128, 2), (3, 9, 256, 2), (3, 9, 512, 2), (2, 9, 1024, 2)]
+        for d in dims:
+            H = d[2]
+            for net in nets:
+                # Full MPN: every compiled rows-per-warp (fwd = bwd) for this
+                # width: R in {1, 2, 4} up to H=256, R=1 above.
+                for rows in ((1, 2, 4) if net == "full" and H <= 256 else (0,)):
+                    run_cuda(rep, False, net, lib, rows, d)
+                lib.mpn_set_fwd_rows(0, H)
+                lib.mpn_set_bwd_rows(0, H)
     if "bf16" in modes:
         lib = build_cuda(bf16=True)
         for net in nets:
