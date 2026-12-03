@@ -328,9 +328,12 @@ static int mpn_rows(int requested, int H) {
     return r;
 }
 
-// Forward default: R=2 for now (tune with bench_mpn.py --fwd-rows).
+// Forward default. Measured (bench_mpn, H=128, bf16, RTX 3060, R = 1 / 2 / 4):
+// train fwd 4.54 / 4.18 / 4.14 ms, rollout step 3.76 / 3.98 / 3.54 ms. R=4 up
+// to H=128 (R*K <= 16); H=64 and 256 are not measured yet (256 keeps R=2).
 static int mpn_fwd_rows(int H) {
-    return mpn_rows(g_mpn_fwd_rows, H);
+    int requested = g_mpn_fwd_rows > 0 ? g_mpn_fwd_rows : (H <= 128 ? 4 : 2);
+    return mpn_rows(requested, H);
 }
 
 // Backward default. Measured (bench_mpn, bf16, RTX 3060, train bwd per

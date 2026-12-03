@@ -239,8 +239,8 @@ $$
 **Kernels.** Row $i$ of $M$ only needs $x_t$ and $h_{t,i}$, so one warp owns one
 (agent, row), keeps that row of $M$ (forward) or $G$ (backward) in registers
 for the whole horizon, and needs no cross-warp sync. Both scans give each
-warp $R$ rows of one agent ($R = 2$ for $H \le 256$, else 1; chosen with
-`tests/bench_mpn.py`), so the rows share the loads of $x_t$ and their
+warp $R$ rows of one agent (forward: 4 up to $H = 128$, 2 at 256; backward:
+2 up to $H = 256$; 1 above; chosen with `tests/bench_mpn.py`), so the rows share the loads of $x_t$ and their
 reductions interleave; the backward also sums the rows' $\partial x$
 contributions in registers before one atomic per column. The scans are templated on
 $K = H/32$, so `hidden_size` must be one of 32, 64, 128, 256, 512 or 1024. The
