@@ -41,16 +41,24 @@ NSCAL = 8  # MPN_SCALARS
 NETWORK_ID = {"pre": 1, "full": 2}  # NetworkType in src/algo.cu / src/puffercpu.c
 
 
+def at_step(v, t, nd):
+    """A scalar param, or its per-(b, t) copy (B, T) broadcast to nd trailing dims.
+    Per-(b, t) copies make autograd return each step's contribution to the scalar
+    gradient, which measures how much the summed gradient cancels."""
+    return v if v.dim() == 0 else v[:, t].reshape(-1, *([1] * nd))
+
+
 def ref_forward(x, state0, term, Ws, rhos, etas):
-    """x (B,T,H), state0 (L,B,H), term (B,T); per-layer W (2H,H), rho, eta scalars."""
+    """x (B,T,H), state0 (L,B,H), term (B,T); per-layer W (2H,H), rho, eta
+    scalars or (B,T) per-step copies."""
     B, T, H = x.shape
     inp, finals = x, []
     for W, rho, eta in zip(Ws, rhos, etas):
-        lam = LAMBDA_MAX * torch.sigmoid(rho)
-        c = eta / math.sqrt(H)
         m = state0[len(finals)]
         outs = []
         for t in range(T):
+            lam = LAMBDA_MAX * torch.sigmoid(at_step(rho, t, 1))
+            c = at_step(eta, t, 1) / math.sqrt(H)
             m = torch.where(term[:, t, None] != 0, torch.zeros_like(m), m)
             xt = inp[:, t]
             comb = (xt * (1 + m)) @ W.T
@@ -63,16 +71,17 @@ def ref_forward(x, state0, term, Ws, rhos, etas):
 
 
 def ref_forward_full(x, state0, term, Ws, rhos, etas):
-    """x (B,T,H), state0 (L,B,H*H) row-major M[i][j], term (B,T); per-layer W (2H,H)."""
+    """x (B,T,H), state0 (L,B,H*H) row-major M[i][j], term (B,T); per-layer W (2H,H),
+    rho, eta scalars or (B,T) per-step copies."""
     B, T, H = x.shape
     inp, finals = x, []
     for W, rho, eta in zip(Ws, rhos, etas):
-        lam = LAMBDA_MAX * torch.sigmoid(rho)
-        c = eta / math.sqrt(H)
         M = state0[len(finals)].reshape(B, H, H)
         Wa = W[:H]
         outs = []
         for t in range(T):
+            lam = LAMBDA_MAX * torch.sigmoid(at_step(rho, t, 2))
+            c = at_step(eta, t, 2) / math.sqrt(H)
             M = torch.where(term[:, t, None, None] != 0, torch.zeros_like(M), M)
             xt = inp[:, t]
             comb = xt @ W.T
@@ -254,6 +263,13 @@ def run_cuda(rep, bf16, net, lib):
     lib.mpn_train_backward(ptr(dx), ptr(gd))
     tol_b = 1e-4
     rep.check("dx", rel_err(dx, xr.grad), tol_b)
+    # Scalar grads sum B*T*H (pre) or B*T*H*H (full) terms that can cancel, so
+    # a relative error against the small total is ill-conditioned. Measure the
+    # error against the summed magnitude of the per-(b, t) contributions.
+    rb = [r.detach().expand(B, T).clone().requires_grad_(True) for r in rhos]
+    eb = [e.detach().expand(B, T).clone().requires_grad_(True) for e in etas]
+    ref_bt, _ = REF[net](x, state0, term, [w.detach() for w in Wr], rb, eb)
+    (ref_bt * gout).sum().backward()
     for l in range(L):
         dw = torch.zeros(2 * H, H, dtype=dt, device=dev)
         lib.mpn_get_wgrad(l, ptr(dw))
@@ -261,8 +277,12 @@ def run_cuda(rep, bf16, net, lib):
         sg = torch.zeros(NSCAL, dtype=dt, device=dev)
         lib.mpn_get_sgrad(l, ptr(sg))
         sg = sg.double().cpu()
-        rep.check(f"drho[{l}]", rel_err(sg[0:1], rr[l].grad.view(1)), tol_b)
-        rep.check(f"deta[{l}]", rel_err(sg[1:2], er[l].grad.view(1)), tol_b)
+        for name, got, ref, parts in (("drho", sg[0], rr[l].grad, rb[l].grad),
+                                      ("deta", sg[1], er[l].grad, eb[l].grad)):
+            scale = parts.abs().sum().item()
+            cancel = scale / max(abs(ref.item()), 1e-30)
+            rep.check(f"{name}[{l}] (cancel x{cancel:.0f})",
+                      abs(got.item() - ref.item()) / max(scale, 1e-30), 1e-5)
         rep.check(f"scalar grad pad[{l}] == 0", sg[2:].abs().max().item(), 0)
 
 
