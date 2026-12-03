@@ -21,6 +21,17 @@ int mpn_precision_bytes() { return (int)sizeof(precision_t); }
 int mpn_num_scalars() { return MPN_SCALARS; }
 float mpn_lambda_max() { return MPN_LAMBDA_MAX; }
 
+// Release the previous init's device buffers so repeated inits (bench_mpn.py
+// loops over networks and settings) don't accumulate GPU memory. The small
+// host-side weight/activation structs are left to leak.
+static void free_alloc(Allocator* a) {
+    if (a->mem != NULL) {
+        cudaFree(a->mem);
+    }
+    free(a->regs);
+    *a = {};
+}
+
 // network: 1 = mpn_pre, 2 = mpn (full). Returns the per-agent state size.
 int mpn_init(int B, int T, int H, int L, unsigned long seed, int network) {
     cublas_init_handle();
@@ -28,7 +39,11 @@ int mpn_init(int B, int T, int H, int L, unsigned long seed, int network) {
     g_net = make_network((NetworkType)network, H, L, T);
     g_S = g_net.state_size;
     g_w = (MPNWeights*)g_net.create_weights(&g_net);
-    g_pa = {}; g_aa = {}; g_ga = {}; g_ra_alloc = {};
+    cudaDeviceSynchronize();
+    free_alloc(&g_pa);
+    free_alloc(&g_aa);
+    free_alloc(&g_ga);
+    free_alloc(&g_ra_alloc);
     g_net.reg_params(g_w, &g_pa);
     alloc_create(&g_pa);
     g_ta = calloc(1, g_net.activation_size);
