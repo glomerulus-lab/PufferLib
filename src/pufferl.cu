@@ -11,6 +11,7 @@
 
 // C standard
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <errno.h>
@@ -255,8 +256,17 @@ void alloc_register(Allocator* a, Int* t) {
 }
 
 void alloc_create(Allocator* alloc) {
-    assert(cudaMalloc(&alloc->mem, alloc->total_bytes) == cudaSuccess
-        && "alloc_create: cudaMalloc failed");
+    // Not inside assert(): the allocation must also happen under NDEBUG.
+    if (cudaMalloc(&alloc->mem, alloc->total_bytes) != cudaSuccess) {
+        cudaGetLastError();  // clear the sticky error before querying
+        size_t free_b = 0, total_b = 0;
+        cudaMemGetInfo(&free_b, &total_b);
+        fprintf(stderr, "alloc_create: cudaMalloc of %.2f GB failed (%.2f GB free of "
+            "%.2f GB). Reduce hidden_size, num_layers, total_agents or minibatch_size "
+            "(network = mpn keeps hidden_size^2 state per agent per layer).\n",
+            alloc->total_bytes / 1e9, free_b / 1e9, total_b / 1e9);
+        exit(1);
+    }
     cudaMemset(alloc->mem, 0, alloc->total_bytes);
     long offset = 0;
     for (int i = 0; i < alloc->num_regs; i++) {
@@ -297,6 +307,7 @@ typedef struct {
     int horizon;
     int total_agents;
     int num_buffers;
+    NetworkType network;
     int hidden_size;
     int num_layers;
     float lr;
@@ -336,6 +347,9 @@ typedef struct {
     int gpu_id;
     int artifact_owner;
     ncclUniqueId* nccl_id;
+    // Set by eval_make: rollout-only trainer, skips train-only buffers
+    // (carry snapshots), which matters for network = mpn's H^2 state.
+    int eval_only;
 } TrainContext;
 
 typedef struct ObsTensor {
@@ -1782,6 +1796,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         .horizon = puf_ini_get(ini, "train", "horizon"),
         .total_agents = puf_ini_get(ini, "vec", "total_agents"),
         .num_buffers = puf_ini_get(ini, "vec", "num_buffers"),
+        .network = parse_network_type(puf_ini_get_str(ini, "policy", "network")),
         .hidden_size = puf_ini_get(ini, "policy", "hidden_size"),
         .num_layers = puf_ini_get(ini, "policy", "num_layers"),
         .lr = puf_ini_get(ini, "train", "learning_rate"),
@@ -1945,8 +1960,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         int slice = vec->policy_layout[b + 1] - vec->policy_layout[b];
         assert(slice > 0 && "policy has no agents");
 
-        pol->arch = build_arch(input_size, h, L,
+        // Frozen (historical) policies share the trainable policy's network type.
+        pol->arch = build_arch(hypers.network, input_size, h, L,
             decoder_output_size, is_continuous, hypers.horizon);
+        int S = pol->arch.network.state_size;
         pol->weights = weights_create(&pol->arch, &pol->params_alloc);
         Allocator* aalloc = pol->frozen ? &pol->activ_alloc : acts;
         pol->buf_acts = (Activations*)calloc(
@@ -1955,13 +1972,30 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         for (int i = 0; i < num_buffers; i++) {
             pol->buf_acts[i] = arch_reg_rollout(
                 &pol->arch, pol->weights, aalloc, slice);
-            pol->buffer_states[i] = {.shape = {L, slice, h}};
+            pol->buffer_states[i] = {.shape = {L, slice, S}};
             alloc_register(aalloc, &pol->buffer_states[i]);
         }
     }
 
     // Train-only extras on policies[0] (trainable).
     Policy* primary = &pufferl->policies[0];
+    int state_size = primary->arch.network.state_size;
+    {
+        // zero_term_state / snapshot_state index (L, A, state_size) with int.
+        long state_elems = (long)num_layers * total_agents * state_size;
+        if (state_elems > INT_MAX) {
+            fprintf(stderr, "Recurrent state too large: %d layers x %d agents x %d "
+                "per agent = %ld elements (max %d). Reduce hidden_size, num_layers "
+                "or total_agents.\n", num_layers, total_agents, state_size,
+                state_elems, INT_MAX);
+            exit(1);
+        }
+        if (state_size != hidden_size) {
+            fprintf(stderr, "Recurrent state: %.2f GB per (layers x agents) copy; the "
+                "trainer keeps several (rollout buffers, train state, carry snapshots)\n",
+                (double)state_elems * sizeof(precision_t) / 1e9);
+        }
+    }
     if (hypers.async) {
         pufferl->actor_weights = weights_create(
             &primary->arch, &pufferl->weight_alloc);
@@ -1976,9 +2010,10 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
     register_rollout_buffers(&pufferl->rollouts,
         acts, rollout_horizon, total_agents, input_size, num_action_heads, act_n);
     // Carry path: per-slot initial RNN states. reset_every_horizon zeros train_state.
-    if (!hypers.reset_every_horizon) {
+    // Eval never trains: rollouts() skips the snapshot when this is unallocated.
+    if (!hypers.reset_every_horizon && !ctx->eval_only) {
         pufferl->rollouts.initial_states = {
-            .shape = {async_slots, num_layers, total_agents, hidden_size}};
+            .shape = {async_slots, num_layers, total_agents, state_size}};
         alloc_register(acts, &pufferl->rollouts.initial_states);
     }
     register_train_buffers(pufferl->train_buf, acts, minibatch_segments, horizon);
@@ -1986,7 +2021,7 @@ PuffeRL* create_pufferl(Ini* ini, TrainContext* ctx) {
         acts, total_agents, horizon, input_size, num_action_heads, act_n);
     register_ppo_buffers(pufferl->ppo_bufs, acts, minibatch_segments,
         hypers.horizon, decoder_output_size, is_continuous);
-    pufferl->train_state = {.shape = {num_layers, total_agents, hidden_size}};
+    pufferl->train_state = {.shape = {num_layers, total_agents, state_size}};
     alloc_register(acts, &pufferl->train_state);
 
     cudaMalloc((void**)&pufferl->rng_offset, (num_buffers + 1) * sizeof(long));
@@ -2974,7 +3009,9 @@ static PuffeRL* eval_make(Ini* ini, TrainContext* ctx, int mode, int render) {
     if (render) {
         puf_ini_put(ini, "train.horizon", "1");
     }
-    PuffeRL* p = create_pufferl(ini, ctx);
+    TrainContext eval_ctx = *ctx;
+    eval_ctx.eval_only = 1;
+    PuffeRL* p = create_pufferl(ini, &eval_ctx);
     if (match) {
         char a_buf[4096], b_buf[4096];
         const char* a = puf_checkpoint_path_key(ini, "load_model_path", a_buf, sizeof(a_buf));

@@ -10,7 +10,14 @@ set -euo pipefail
 
 ENV_NAME="${1:-breakout}"
 shift || true
-EXTRA=("$@")
+# ./puffer takes overrides as --section.key=value; accept them with or without --.
+EXTRA=()
+for arg in "$@"; do
+    case "$arg" in
+        --*) EXTRA+=("$arg") ;;
+        *)   EXTRA+=("--$arg") ;;
+    esac
+done
 
 STEPS="${PROFILE_STEPS:-4000000}"
 OUT="${PROFILE_OUT:-profile}"
@@ -33,8 +40,8 @@ nsys profile \
     --trace=cuda,nvtx \
     -o "$OUT" \
     ./puffer train \
-        "base.profile=1" \
-        "train.total_timesteps=$STEPS" \
+        "--base.profile=1" \
+        "--train.total_timesteps=$STEPS" \
         "${EXTRA[@]}"
 
 REP="${OUT}.nsys-rep"
@@ -72,8 +79,9 @@ SELECT
       THEN 'matmul'
     WHEN name LIKE '%ppo_loss%' OR name LIKE '%ppo_var_mean%' OR name LIKE '%ppo_loss_reduce%'
       THEN 'ppo_loss'
-    WHEN name LIKE '%mpn%' OR name LIKE '%scan%' OR name LIKE 'add_kernel%'
-      THEN 'mpn'
+    WHEN name LIKE '%mpn%' OR name LIKE '%mingru%' OR name LIKE '%scan%'
+      OR name LIKE 'add_kernel%'
+      THEN 'rnn'
     WHEN name LIKE '%muon%' OR name LIKE '%newton%' OR name LIKE '%ns_step%'
       THEN 'muon'
     WHEN name LIKE '%_step_kernel%' OR name LIKE 'gpu_%' AND name LIKE '%step%'
@@ -127,7 +135,8 @@ FROM kern
 WHERE name NOT LIKE '%gemm%' AND name NOT LIKE '%Gemm%' AND name NOT LIKE '%GEMM%'
   AND name NOT LIKE '%cublasLt%' AND name NOT LIKE '%xmma%' AND name NOT LIKE '%splitK%'
   AND name NOT LIKE '%splitk%' AND name NOT LIKE '%Kernel2%'
-  AND name NOT LIKE '%ppo_%' AND name NOT LIKE '%mpn%' AND name NOT LIKE '%scan%'
+  AND name NOT LIKE '%ppo_%' AND name NOT LIKE '%mpn%' AND name NOT LIKE '%mingru%'
+  AND name NOT LIKE '%scan%'
   AND name NOT LIKE '%muon%' AND name NOT LIKE '%cast%' AND name NOT LIKE '%select_copy%'
   AND name NOT LIKE '%transpose%' AND name NOT LIKE '%scatter%' AND name NOT LIKE '%sample%'
   AND name NOT LIKE '%advantage%' AND name NOT LIKE '%prio%' AND name NOT LIKE '%assemble%'
