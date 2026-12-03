@@ -42,6 +42,9 @@ def main():
     p.add_argument("--warmup", type=int, default=3)
     p.add_argument("--iters", type=int, default=20)
     p.add_argument("--float", action="store_true", help="fp32 build instead of bf16")
+    p.add_argument("--bwd-rows", default="0",
+                   help="mpn backward rows per warp to time, comma-separated "
+                        "(0 = default for the hidden size), e.g. 1,2,4")
     args = p.parse_args()
     nets = args.nets or list(NETWORK_ID)
     bad = [n for n in nets if n not in NETWORK_ID]
@@ -53,6 +56,9 @@ def main():
     lib.mpn_time_train.argtypes = [VP] * 4 + [ctypes.c_int] * 2 + [fptr] * 2
     lib.mpn_time_rollout.argtypes = [VP] * 2 + [ctypes.c_int] * 2
     lib.mpn_time_rollout.restype = ctypes.c_float
+    lib.mpn_set_bwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.mpn_set_bwd_rows.restype = ctypes.c_int
+    bwd_rows = [int(r) for r in args.bwd_rows.split(",")]
 
     dev = "cuda"
     dt = torch.float32 if args.float else torch.bfloat16
@@ -68,7 +74,11 @@ def main():
     print(f"{'network':<9} {'train fwd':>10} {'train bwd':>10} {'train/epoch':>12} "
           f"{'rollout step':>13} {'rollout/epoch':>14}")
 
-    for net in nets:
+    runs = [(net, r) for net in nets for r in (bwd_rows if net == "mpn" else [0])]
+    for net, rows in runs:
+        label = net
+        if net == "mpn":
+            label += f" r={lib.mpn_set_bwd_rows(rows, H)}"
         # Train shapes. The harness ties B to both train and rollout
         # activations, so rollout gets its own init below (it leaks the
         # previous allocations, which is fine for a one-shot benchmark).
@@ -91,7 +101,7 @@ def main():
 
         train_epoch = mb_per_epoch * (fwd.value + bwd.value) / 1000
         roll_epoch = T * args.buffers * roll / 1000
-        print(f"{net:<9} {fwd.value:>8.2f}ms {bwd.value:>8.2f}ms {train_epoch:>10.3f}s "
+        print(f"{label:<9} {fwd.value:>8.2f}ms {bwd.value:>8.2f}ms {train_epoch:>10.3f}s "
               f"{roll:>11.3f}ms {roll_epoch:>12.3f}s")
     print()
 

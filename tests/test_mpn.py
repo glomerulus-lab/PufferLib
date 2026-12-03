@@ -168,6 +168,8 @@ def build_cuda(bf16):
     lib = ctypes.CDLL(so)
     lib.mpn_init.argtypes = [ctypes.c_int] * 4 + [ctypes.c_ulong, ctypes.c_int]
     lib.mpn_init.restype = ctypes.c_int
+    lib.mpn_set_bwd_rows.argtypes = [ctypes.c_int, ctypes.c_int]
+    lib.mpn_set_bwd_rows.restype = ctypes.c_int
     lib.mpn_param_elems.restype = ctypes.c_long
     lib.mpn_grad_elems.restype = ctypes.c_long
     lib.mpn_lambda_max.restype = ctypes.c_float
@@ -185,7 +187,7 @@ def ptr(t):
     return VP(t.data_ptr())
 
 
-def run_cuda(rep, bf16, net, lib):
+def run_cuda(rep, bf16, net, lib, rows=0):
     B, T, H, L = 6, 37, 64, 2
     dt = torch.bfloat16 if bf16 else torch.float32
     assert lib.mpn_precision_bytes() == (2 if bf16 else 4)
@@ -195,6 +197,8 @@ def run_cuda(rep, bf16, net, lib):
     assert S == state_size(net, H), (S, net)
     dev = "cuda"
     tag = f"{'bf16' if bf16 else 'cuda'} {net}"
+    if net == "full":
+        tag += f" rows={lib.mpn_set_bwd_rows(rows, H)}"
 
     print(f"[{tag}] layout + init")
     expect = L * (2 * H * H + NSCAL)
@@ -367,7 +371,10 @@ if __name__ == "__main__":
     if "cuda" in modes:
         lib = build_cuda(bf16=False)
         for net in nets:
-            run_cuda(rep, False, net, lib)
+            # Full MPN: check every compiled backward rows-per-warp at H=64.
+            for rows in ((1, 2, 4) if net == "full" else (0,)):
+                run_cuda(rep, False, net, lib, rows)
+            lib.mpn_set_bwd_rows(0, 64)
     if "bf16" in modes:
         lib = build_cuda(bf16=True)
         for net in nets:

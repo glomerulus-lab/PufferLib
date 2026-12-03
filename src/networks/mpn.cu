@@ -10,15 +10,15 @@
 // Only W_a is plastic; the gate is static. W x is one time-parallel GEMM and
 // the sequential scan only adds (W_a ⊙ M~) x and updates M.
 //
-// Rows of M are independent given x: row i needs only x_t and h_{t,i}. One
-// warp owns one (agent, row), keeps that row of M (and of W_a) in registers
-// for the whole T loop, and needs no cross-warp sync. Lane l holds columns
-// j = l + 32k for k < K = H/32.
+// Rows of M are independent given x: row i needs only x_t and h_{t,i}. In
+// the forward one warp owns one (agent, row) and keeps that row of M (and of
+// W_a) in registers for the whole T loop; the backward gives each warp R rows
+// of one agent (mpn_bwd_rows) so they share x loads. No cross-warp sync. Lane
+// l holds columns j = l + 32k for k < K = H/32.
 //
 // Training stores every post-reset M~_{t-1} (B, T, H*H) for the backward
 // scan. Cross-row sums in the backward (dx and dW of the plastic term) use
-// f32 atomics. This is the simple, exact version; see MPN.md for the plan to
-// checkpoint/recompute and to replace the atomics.
+// f32 atomics after summing a warp's R rows in registers.
 // Included from algo.cu; selected with [policy] network = mpn.
 #include "mpn_common.cu"
 
@@ -142,17 +142,20 @@ __global__ void mpn_post_backward(precision_t* __restrict__ grad_combined,
     grad_hw[idx] = from_float(go * (1.0f - s));
 }
 
-// Reverse scan for warp (b, i). G = dL/dM_t (row i) is carried in registers;
+// Reverse scan. Each warp owns R consecutive rows i0..i0+R-1 of one agent b,
+// so per step x_t is loaded once for all R rows, the R row reductions run
+// interleaved, and the R rows' dx contributions are summed in registers before
+// one f32 atomic per column. G = dL/dM_t (R rows) is carried in registers;
 // truncated BPTT: G = 0 after the last step, and nothing flows into M_0.
-// Per step t (descending), with M~ = M~_{t-1} from m_cache:
+// Per step t (descending), per row i, with M~ = M~_{t-1} from m_cache:
 //   dh   = grad_combined[a-half] + c * (G x_t)_i
 //   da   = dh * (1 - h^2)                       -> grad_combined[a-half]
-//   dx_mod[t, j] += c*G_ij*h_i + W_ij*M~_ij*da_i   (f32 atomics across rows)
+//   dx_mod[t, j] += sum_i (c*G_ij*h_i + W_ij*M~_ij*da_i)   (f32 atomics across warps)
 //   dW_a[i, j]   += da_i * x_j * M~_ij              (summed in registers)
 //   dlambda += sum_j G_ij*M~_ij,  dc += h_i * (G x_t)_i
 //   G <- (1 - d_t) * (lambda*G + W_ij*da_i*x_j)
 // The unmodulated terms (da x^T for dW, W^T da for dx) are left to the GEMMs.
-template <int K>
+template <int K, int R>
 __global__ void mpn_scan_backward(precision_t* __restrict__ grad_combined,
         float* __restrict__ dx_mod, float* __restrict__ dw_mod,
         float* __restrict__ scal_acc, const precision_t* __restrict__ combined,
@@ -161,64 +164,97 @@ __global__ void mpn_scan_backward(precision_t* __restrict__ grad_combined,
         const precision_t* __restrict__ scal, int B, int T, int H) {
     int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
     int lane = threadIdx.x & 31;
-    if (warp >= B * H) {
+    int groups = H / R;  // row groups per agent
+    if (warp >= B * groups) {
         return;  // warp-uniform
     }
-    int b = warp / H, i = warp % H;
+    int b = warp / groups, i0 = (warp % groups) * R;
     float lam, c;
     mpn_coeffs(scal, H, &lam, &c);
 
-    float w[K], g[K], dw[K], xv[K], mp[K];
+    float w[R][K], g[R][K], dw[R][K], mp[R][K], xv[K];
     #pragma unroll
-    for (int k = 0; k < K; k++) {
-        w[k] = to_float(W[(long)i * H + lane + 32 * k]);
-        g[k] = 0.0f;
-        dw[k] = 0.0f;
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int k = 0; k < K; k++) {
+            w[r][k] = to_float(W[(long)(i0 + r) * H + lane + 32 * k]);
+            g[r][k] = 0.0f;
+            dw[r][k] = 0.0f;
+        }
     }
     float d_lam = 0.0f, d_c = 0.0f;
 
     for (int t = T - 1; t >= 0; t--) {
         long bt = (long)b * T + t;
         long xrow = bt * H;
-        long crow = (bt * H + i) * H;
-        long ai = bt * 2 * H + i;
-        float h = tanhf(to_float(combined[ai]));
-        float dh_out = to_float(grad_combined[ai]);
-        float gx_part = 0.0f;
+        long arow = bt * 2 * H + i0;      // a-half entries of rows i0..i0+R-1
+        long crow = (bt * H + i0) * H;    // R consecutive cached rows
+        float h[R], dh_out[R], gx[R];
         #pragma unroll
         for (int k = 0; k < K; k++) {
-            int j = lane + 32 * k;
-            xv[k] = to_float(x[xrow + j]);
-            mp[k] = to_float(m_cache[crow + j]);
-            gx_part += g[k] * xv[k];
-            d_lam += g[k] * mp[k];
+            xv[k] = to_float(x[xrow + lane + 32 * k]);
         }
-        // Shuffle syncs the warp: all lanes read grad_combined[ai] before lane 0 writes.
-        float gx = mpn_warp_sum(gx_part);
-        float da = (dh_out + c * gx) * (1.0f - h * h);
-        if (lane == 0) {
-            grad_combined[ai] = from_float(da);
-            d_c += h * gx;
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            h[r] = tanhf(to_float(combined[arow + r]));
+            dh_out[r] = to_float(grad_combined[arow + r]);
+            gx[r] = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < K; k++) {
+                mp[r][k] = to_float(m_cache[crow + (long)r * H + lane + 32 * k]);
+                gx[r] += g[r][k] * xv[k];
+                d_lam += g[r][k] * mp[r][k];
+            }
+        }
+        // R interleaved warp sums. The shuffles sync the warp, so every lane
+        // has read grad_combined[arow + r] before any lane overwrites it.
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                gx[r] += __shfl_xor_sync(0xffffffff, gx[r], off);
+            }
+        }
+        float da[R];
+        #pragma unroll
+        for (int r = 0; r < R; r++) {
+            da[r] = (dh_out[r] + c * gx[r]) * (1.0f - h[r] * h[r]);
+            if (lane == r) {
+                grad_combined[arow + r] = from_float(da[r]);
+            }
+            if (lane == 0) {
+                d_c += h[r] * gx[r];
+            }
         }
         #pragma unroll
         for (int k = 0; k < K; k++) {
-            int j = lane + 32 * k;
-            atomicAdd(&dx_mod[xrow + j], c * g[k] * h + w[k] * mp[k] * da);
-            dw[k] += da * xv[k] * mp[k];
-            g[k] = lam * g[k] + w[k] * da * xv[k];
+            float dx = 0.0f;
+            #pragma unroll
+            for (int r = 0; r < R; r++) {
+                dx += c * g[r][k] * h[r] + w[r][k] * mp[r][k] * da[r];
+                dw[r][k] += da[r] * xv[k] * mp[r][k];
+                g[r][k] = lam * g[r][k] + w[r][k] * da[r] * xv[k];
+            }
+            atomicAdd(&dx_mod[xrow + lane + 32 * k], dx);
         }
         // M~_{t-1} was reset to 0 before step t: no flow into earlier state.
         if (terminals != NULL && to_float(terminals[b * T + t]) != 0.0f) {
             #pragma unroll
-            for (int k = 0; k < K; k++) {
-                g[k] = 0.0f;
+            for (int r = 0; r < R; r++) {
+                #pragma unroll
+                for (int k = 0; k < K; k++) {
+                    g[r][k] = 0.0f;
+                }
             }
         }
     }
 
     #pragma unroll
-    for (int k = 0; k < K; k++) {
-        atomicAdd(&dw_mod[(long)i * H + lane + 32 * k], dw[k]);
+    for (int r = 0; r < R; r++) {
+        #pragma unroll
+        for (int k = 0; k < K; k++) {
+            atomicAdd(&dw_mod[(long)(i0 + r) * H + lane + 32 * k], dw[r][k]);
+        }
     }
     d_lam = mpn_warp_sum(d_lam);
     if (lane == 0) {
@@ -267,21 +303,43 @@ static void mpn_launch_scan_forward(precision_t* combined, precision_t* m_cache,
     }
 }
 
+// Rows per warp in the backward scan. 0 = default for the hidden size;
+// tests/bench_mpn.py overrides it through the test harness.
+static int g_mpn_bwd_rows = 0;
+
+// Default rows per warp: R*K <= 16 keeps the R-row register arrays small.
+static int mpn_bwd_rows(int H) {
+    int K = H / 32;
+    int r = g_mpn_bwd_rows > 0 ? g_mpn_bwd_rows : (K <= 4 ? 4 : (K == 8 ? 2 : 1));
+    // Compiled (K, R): R in {1, 2, 4} for K <= 8, R = 1 above.
+    if (K > 8 || (r != 1 && r != 2 && r != 4)) {
+        r = 1;
+    }
+    return r;
+}
+
 static void mpn_launch_scan_backward(precision_t* grad_combined, float* dx_mod,
         float* dw_mod, float* scal_acc, const precision_t* combined,
         const precision_t* m_cache, const precision_t* x, const precision_t* terminals,
         const precision_t* W, const precision_t* scal, int B, int T, int H,
         cudaStream_t stream) {
-    dim3 grid = mpn_scan_grid(B, H), block(32 * MPN_WARPS_PER_BLOCK);
-    switch (H / 32) {
-#define MPN_CASE(K) case K: mpn_scan_backward<K><<<grid, block, 0, stream>>>( \
-        grad_combined, dx_mod, dw_mod, scal_acc, combined, m_cache, x, terminals, \
-        W, scal, B, T, H); break;
-    MPN_K_CASES(MPN_CASE)
-#undef MPN_CASE
-    default:
-        assert(0 && "mpn: unsupported hidden size");
+    int K = H / 32, R = mpn_bwd_rows(H);
+    long warps = (long)B * (H / R);
+    dim3 grid((unsigned)((warps + MPN_WARPS_PER_BLOCK - 1) / MPN_WARPS_PER_BLOCK));
+    dim3 block(32 * MPN_WARPS_PER_BLOCK);
+#define MPN_BWD(KK, RR) \
+    if (K == KK && R == RR) { \
+        mpn_scan_backward<KK, RR><<<grid, block, 0, stream>>>(grad_combined, dx_mod, \
+            dw_mod, scal_acc, combined, m_cache, x, terminals, W, scal, B, T, H); \
+        return; \
     }
+    MPN_BWD(1, 1) MPN_BWD(1, 2) MPN_BWD(1, 4)
+    MPN_BWD(2, 1) MPN_BWD(2, 2) MPN_BWD(2, 4)
+    MPN_BWD(4, 1) MPN_BWD(4, 2) MPN_BWD(4, 4)
+    MPN_BWD(8, 1) MPN_BWD(8, 2) MPN_BWD(8, 4)
+    MPN_BWD(16, 1) MPN_BWD(32, 1)
+#undef MPN_BWD
+    assert(0 && "mpn: unsupported hidden size");
 }
 
 struct MPNActivations {

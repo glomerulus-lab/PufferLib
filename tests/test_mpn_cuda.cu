@@ -44,6 +44,12 @@ int mpn_init(int B, int T, int H, int L, unsigned long seed, int network) {
     return g_S;
 }
 
+// Full MPN backward rows per warp (0 = default). Returns the R actually used.
+int mpn_set_bwd_rows(int rows, int H) {
+    g_mpn_bwd_rows = rows;
+    return mpn_bwd_rows(H);
+}
+
 // Flat param / grad buffers exactly as Muon sees them (layout check).
 long mpn_param_elems() { return g_pa.total_elems; }
 long mpn_grad_elems() { return g_ga.total_elems; }
